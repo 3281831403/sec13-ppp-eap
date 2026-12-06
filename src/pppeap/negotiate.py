@@ -45,7 +45,9 @@ def _method(value):
 
 def canonical_exchange(exchange):
     """Serialize a submitted negotiation into comparable canonical bytes."""
-    return json.dumps(exchange, ensure_ascii=True).encode("ascii")
+    return json.dumps(
+        exchange, ensure_ascii=True, sort_keys=True, separators=(",", ":")
+    ).encode("ascii")
 
 
 def digest_of(exchange):
@@ -123,8 +125,12 @@ def choose_offer(state, policy=DEFAULT_POLICY):
     offer = []
     for item in raw:
         method = _method(item)
+        if method not in METHODS:
+            raise ValueError(ERROR)
+        if method in offer:
+            raise ValueError(ERROR)
         offer.append(method)
-    allowed = SUPPORTED
+    allowed = ("eap-tls",) if policy == "strict" else SUPPORTED
     chosen = ""
     for method in offer:
         if method in allowed:
@@ -154,10 +160,14 @@ def check_exchange(state):
         if not isinstance(frame, dict) or set(frame) != {"id", "type", "method"}:
             raise ValueError(ERROR)
         ident = _count(frame["id"], 1, MAX_FRAMES)
+        if ident != index + 1:
+            raise ValueError(ERROR)
         frame_type = _text(frame["type"], 12)
         if frame_type not in FRAME_TYPES:
             raise ValueError(ERROR)
-        method = _text(frame["method"], 16) if frame["method"] else ""
+        if not isinstance(frame["method"], str):
+            raise ValueError(ERROR)
+        method = frame["method"]
         frames.append({"id": ident, "type": frame_type, "method": method})
     body = frames[:-1]
     last = frames[-1]
@@ -167,6 +177,10 @@ def check_exchange(state):
         raise ValueError(ERROR)
     expected = "request"
     for frame in body:
+        if frame["type"] != expected:
+            raise ValueError(ERROR)
+        if not frame["method"] or frame["method"] != state["method"]:
+            raise ValueError(ERROR)
         expected = "response" if expected == "request" else "request"
     out = dict(state)
     out["frames"] = frames
@@ -182,7 +196,9 @@ def judge_policy(state, policy=DEFAULT_POLICY):
         raise ValueError(ERROR)
     if state.get("state") != "exchange":
         return state
-    floor = MIN_MTU if policy == "strict" else STRICT_MTU
+    floor = STRICT_MTU if policy == "strict" else MIN_MTU
+    if state["link"]["mtu"] < floor:
+        raise ValueError(ERROR)
     out = dict(state)
     out["policy"] = policy
     out["state"] = "judged"
@@ -196,7 +212,7 @@ def _reject(stage, reason):
         "state": "rejected",
         "stage": stage,
         "reason": reason,
-        "stages": list(STAGES),
+        "stages": list(STAGES[: STAGES.index(stage) + 1]),
         "method": "",
         "frames": 0,
         "mtu": 0,
